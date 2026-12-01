@@ -1,0 +1,15 @@
+services:
+  github-slack-notifications:
+    image: ghcr.io/macwilk/github-slack-notifier:latest
+    build: .
+    restart: unless-stopped
+    # Taken from the shell that runs `docker compose up`. Add any setting from config.example.yml the same way.
+    environment:
+      - GITHUB_TOKEN
+      - SLACK_TOKEN
+      - SLACK_CHANNEL
+    volumes:
+      - data:/data
+
+volumes:
+  data:
