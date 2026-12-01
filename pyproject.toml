@@ -1,0 +1,58 @@
+[project]
+name = "github-slack-notifications"
+version = "0.1.0"
+description = "Forwards your GitHub notifications to Slack"
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [
+    { name = "macwilk", email = "48840307+macwilk@users.noreply.github.com" }
+]
+requires-python = ">=3.15"
+dependencies = [
+    "httpx2>=2.17.0",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.3",
+    "pyyaml>=6.0.4",
+]
+
+[project.scripts]
+github-slack-notifications = "github_slack_notifications.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+    "ty>=1.0.0",
+    "types-pyyaml>=6.0.12",
+]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "COM812",  # conflicts with the formatter
+    "CPY",     # no copyright headers, LICENSE and the package metadata carry the license
+    "D1",      # docstrings are written where they add something, not on every definition
+    "D203",    # conflicts with D211
+    "D213",    # conflicts with D212
+]
+
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-base-classes = ["pydantic.BaseModel", "pydantic_settings.BaseSettings"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "PLR2004", "SLF001"]
+
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.pytest.ini_options]
+addopts = ["--strict-markers", "--strict-config"]
+testpaths = ["tests"]

@@ -1,0 +1,37 @@
+# Every setting with its default. Set any of them in the environment instead, joining nested keys with __,
+# like MUTE__KINDS='["ci_running"]'. GITHUB_TOKEN, SLACK_TOKEN and SLACK_CHANNEL only come from there.
+
+mute:
+  # Event kinds to never post, from the README's list
+  kinds: [ci_running]
+  # Notification reasons to skip: https://docs.github.com/en/rest/activity/notifications#about-notification-reasons
+  reasons:
+    - approval_requested
+    - invitation
+    - manual
+    - member_feature_requested
+    - security_advisory_credit
+    - security_alert
+    - subscribed
+  # owner/repo names to skip
+  repos: []
+  # Skip what you've already read on GitHub
+  already_read: false
+
+# Mark what's been forwarded as read on GitHub
+mark_read: true
+oldest_first: true
+# Post everything from one poll together
+batch: true
+# Post a pull request's CI only when its result changes
+ci_changes_only: true
+# owner/repo: [workflow or check names to leave out of CI results]
+ignore_checks: {}
+state_file: state.json
+
+slack:
+  channel: ""
+  # The name and icon need the chat:write.customize scope
+  username: GitHub
+  icon_url: https://avatars.githubusercontent.com/u/9919?s=460&v=4
+  icon_emoji: ""

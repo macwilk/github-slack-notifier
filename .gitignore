@@ -1,0 +1,8 @@
+.venv
+.venv.nosync
+__pycache__/
+.ruff_cache/
+.pytest_cache/
+dist/
+config.yml
+state.json
