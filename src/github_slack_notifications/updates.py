@@ -37,7 +37,8 @@ logger = logging.getLogger(__name__)
 EXCERPT_LENGTH = 1500
 # For a reminder of what was reacted to or resolved, rather than the thing itself.
 QUOTE_LENGTH = 280
-MERGEABLE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
+# UNSTABLE means checks that aren't required are failing, like preview deploys, which don't hold up a merge.
+MERGEABLE_STATES = frozenset({"CLEAN", "HAS_HOOKS", "UNSTABLE"})
 HAPPENED_KINDS = {
     "MergedEvent": EventKind.MERGED,
     "ClosedEvent": EventKind.CLOSED,

@@ -204,6 +204,10 @@ class TestCi:
 
 
 class TestMergeState:
+    def test_failing_checks_that_arent_required_dont_hold_it_up(self) -> None:
+        unstable = pull(reviewDecision="APPROVED", mergeStateStatus="UNSTABLE")
+        assert K.READY_TO_MERGE in kinds(unstable)
+
     def test_ready_to_merge_once_per_head(self) -> None:
         ready = pull(reviewDecision="APPROVED", mergeStateStatus="CLEAN")
         events, state = run(ready, previous(ci="ci_passed"))
@@ -215,7 +219,7 @@ class TestMergeState:
         "fields",
         [
             {"reviewDecision": "REVIEW_REQUIRED", "mergeStateStatus": "CLEAN"},
-            {"reviewDecision": "APPROVED", "mergeStateStatus": "UNSTABLE"},
+            {"reviewDecision": "APPROVED", "mergeStateStatus": "BLOCKED"},
             {"reviewDecision": "APPROVED", "mergeStateStatus": "CLEAN", "isDraft": True},
             {"reviewDecision": None, "mergeStateStatus": "CLEAN"},
         ],
