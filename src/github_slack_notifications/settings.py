@@ -1,13 +1,15 @@
 import os
+import re
+from functools import cached_property
 from pathlib import Path
 from typing import Self, override
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from github_slack_notifications.events import EventKind
-from github_slack_notifications.slack import SlackSettings
 
 APP = "github-slack-notifications"
 TOKENS = frozenset({"github_token", "slack_token"})
@@ -20,7 +22,8 @@ class SettingsError(Exception):
 class Mute(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kinds: list[EventKind] = Field(default_factory=lambda: [EventKind.CI_RUNNING])
+    # Apps react to acknowledge, like Greptile's thumbs-up on every reply to its comments.
+    app_reactions: bool = True
     # https://docs.github.com/en/rest/activity/notifications#about-notification-reasons
     reasons: list[str] = Field(
         default_factory=lambda: [
@@ -34,13 +37,51 @@ class Mute(BaseModel):
         ]
     )
     repos: list[str] = Field(default_factory=list)
+    authors: list[str] = Field(default_factory=lambda: ["vercel[bot]"])
     already_read: bool = False
+
+
+class SlackSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    channel: str = ""
+    username: str = "GitHub"
+    icon_url: str = "https://avatars.githubusercontent.com/u/9919?s=460&v=4"
+    icon_emoji: str = ""
+    threads: bool = False
+    broadcast: bool = True
+
+
+class Digest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    time: str = "09:00"
+    timezone: str = "UTC"
+    weekdays_only: bool = True
+
+    @field_validator("time")
+    @classmethod
+    def _clock_time(cls, value: str) -> str:
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value):
+            msg = f"{value!r} isn't a time like 09:00"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def _known_zone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as err:
+            msg = f"{value!r} isn't a timezone like America/New_York"
+            raise ValueError(msg) from err
+        return value
 
 
 class Settings(BaseSettings):
     """Settings from the environment, over the config file, over these defaults.
 
-    Nested keys take a double underscore in the environment, like MUTE__KINDS='["ci_running"]'.
+    Nested keys take a double underscore in the environment, like DIGEST__TIMEZONE=America/New_York.
     """
 
     model_config = SettingsConfigDict(env_nested_delimiter="__", extra="forbid")
@@ -48,14 +89,16 @@ class Settings(BaseSettings):
     github_token: SecretStr = SecretStr("")
     slack_token: SecretStr = SecretStr("")
     slack_channel: str = ""
+    # The kinds of event to post. Nothing is posted until it's listed here, so kinds added later stay off.
+    notify: list[EventKind] = Field(default_factory=list)
     mute: Mute = Field(default_factory=Mute)
-    mark_read: bool = True
-    oldest_first: bool = True
-    batch: bool = True
-    ci_changes_only: bool = True
+    mark_read: bool = False
+    push: bool = True
+    sync_interval: int = Field(default=60, ge=15)
     ignore_checks: dict[str, list[str]] = Field(default_factory=dict)
     state_file: Path = Path("state.json")
     slack: SlackSettings = Field(default_factory=SlackSettings)
+    digest: Digest = Field(default_factory=Digest)
 
     @override
     @classmethod
@@ -76,8 +119,19 @@ class Settings(BaseSettings):
             self.slack.channel = self.slack_channel
         return self
 
-    def is_muted(self, kind: EventKind) -> bool:
-        return kind in self.mute.kinds
+    def is_muted_author(self, login: str) -> bool:
+        return login.lower() in self._muted_authors
+
+    def is_muted_repo(self, repo: str) -> bool:
+        return repo.lower() in self._muted_repos
+
+    @cached_property
+    def _muted_authors(self) -> frozenset[str]:
+        return frozenset(author.lower() for author in self.mute.authors)
+
+    @cached_property
+    def _muted_repos(self) -> frozenset[str]:
+        return frozenset(repo.lower() for repo in self.mute.repos)
 
     def ignored_checks(self, repo: str) -> frozenset[str]:
         return frozenset(

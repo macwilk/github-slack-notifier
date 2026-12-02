@@ -1,10 +1,15 @@
 # Every setting with its default. Set any of them in the environment instead, joining nested keys with __,
-# like MUTE__KINDS='["ci_running"]'. GITHUB_TOKEN, SLACK_TOKEN and SLACK_CHANNEL only come from there.
+# like DIGEST__TIMEZONE=America/New_York, with JSON for lists. GITHUB_TOKEN, SLACK_TOKEN and SLACK_CHANNEL only come
+# from there.
+
+# The kinds of event to post, from the README's list. Nothing is posted until you list what you want, so kinds added
+# in later releases stay off until you add them too.
+notify: []
 
 mute:
-  # Event kinds to never post, from the README's list
-  kinds: [ci_running]
-  # Notification reasons to skip: https://docs.github.com/en/rest/activity/notifications#about-notification-reasons
+  # Leave out reactions from apps, like Greptile's thumbs-up on every reply to its comments
+  app_reactions: true
+  # Inbox notification reasons to skip: https://docs.github.com/en/rest/activity/notifications#about-notification-reasons
   reasons:
     - approval_requested
     - invitation
@@ -15,17 +20,19 @@ mute:
     - subscribed
   # owner/repo names to skip
   repos: []
-  # Skip what you've already read on GitHub
+  # People and apps whose activity is never posted
+  authors: ["vercel[bot]"]
+  # Skip inbox notifications you've already read on GitHub
   already_read: false
 
-# Mark what's been forwarded as read on GitHub
-mark_read: true
-oldest_first: true
-# Post everything from one poll together
-batch: true
-# Post a pull request's CI only when its result changes
-ci_changes_only: true
-# owner/repo: [workflow or check names to leave out of CI results]
+# Mark everything read in your GitHub inbox once it's been looked at, posted or not
+mark_read: false
+# React to reviews, CI and merges on your pull requests the moment they happen, besides the regular sync, when you
+# want any of those
+push: true
+# Seconds between syncs
+sync_interval: 60
+# owner/repo: [workflow, check or status names to leave out of CI results]
 ignore_checks: {}
 state_file: state.json
 
@@ -35,3 +42,13 @@ slack:
   username: GitHub
   icon_url: https://avatars.githubusercontent.com/u/9919?s=460&v=4
   icon_emoji: ""
+  # Keep each pull request or issue in its own Slack thread. Slack only notifies you about replies in a thread a
+  # bot started when they're broadcast, which also shows each reply in the conversation.
+  threads: false
+  broadcast: true
+
+# When the review_digest, the daily list of pull requests waiting on your review, goes out
+digest:
+  time: "09:00"
+  timezone: UTC
+  weekdays_only: true

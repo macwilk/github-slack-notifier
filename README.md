@@ -1,36 +1,63 @@
 # github-slack-notifications
 
-Your GitHub notifications as Slack messages: review requests, comments and replies, reviews, merges, CI results
-and a heads-up when your pull request is ready to merge, sent to you as DMs from a Slack app that can only post.
+Everything on GitHub that concerns you, as Slack DMs from an app that can only post: reviews and comments on your
+pull requests, bot reviews like Greptile's, CI results including commit statuses like Vercel's, review requests,
+mentions, replies, merges, conflicts, a heads-up when your pull request is ready to merge, and a daily list of what's
+waiting on your review. Each one is a card with a colored bar: the title, linked on its number, what happened, the
+whole comment or the failing checks, then the branch.
 
 ```
-*:white_check_mark: Approved by kim*
-acme/app #7 Add the widget
+#7 Add the widget
+:speech_balloon: greptile-apps reviewed `widget.py:210` and 2 more comments
+P1 Branches control the same cluster across worktrees
+
+Record which worktree owns each cluster before pruning.
+add-widget into main
 ```
 
-## What gets posted
+## How it works
 
-It polls GitHub's notifications API (once a minute, or as often as GitHub's `X-Poll-Interval` allows), works out
-what happened on each pull request, issue, workflow run or release, and posts it. Your own activity is never posted,
-and what's forwarded is marked read on GitHub.
+It doesn't rely on GitHub deciding to notify you. Every minute it finds the pull requests and issues that concern
+you (yours, ones waiting on your review, ones you've reviewed, and anything that involves you) and reads what's new on
+their timelines, along with each pull request's checks, commit statuses and merge state. On your pull requests, and
+ones you're reviewing, GitHub's event subscriptions push reviews, CI results, pushes, conflicts and merges the moment
+they happen, so those arrive in seconds. Your notification inbox fills in releases, workflow failures off your pull
+requests and anything else GitHub sends.
+
+GitHub goes down often, so it treats that as routine: brief failures are retried on the spot, rate limits are waited
+out, and during an outage it checks every few seconds and catches up on everything the moment GitHub answers. Posts
+wait in a saved outbox until Slack takes them, so neither outage nor restart loses or reorders one, and nothing is
+posted twice. The first run records what already exists without posting it. If GitHub stays down for 15 minutes it
+says so in Slack, and again once it's back.
+
+Nothing is posted until you list the kinds you want in `NOTIFY`, and only what those kinds need is fetched from
+GitHub. Kinds added in later releases stay off until you add them too.
 
 | Kind | Posted as |
 |---|---|
-| `merged`, `closed`, `reopened`, `opened`, `updated` | :twisted_rightwards_arrows: Merged, :no_entry_sign: Closed, :recycle: Reopened by kim, :sparkles: Opened, :arrows_counterclockwise: Updated |
-| `approved`, `changes_requested`, `review_comment`, `review_reply`, `review_dismissed` | :white_check_mark: Approved by kim, :warning: Changes requested by kim, :speech_balloon: Review comment from kim, :speech_balloon: Reply from kim in a review thread, :wastebasket: Review dismissed by kim |
-| `comment` | :speech_balloon: Comment from kim |
-| `review_requested`, `assigned`, `mentioned` | :eyes: Your review is requested, :point_right: Assigned to you, :mega: You were mentioned |
-| `edited`, `renamed`, `ready_for_review`, `converted_to_draft`, `force_pushed`, `base_changed` | :pencil2: Description edited by kim, :pencil2: Renamed by kim, and so on |
-| `ci_failed`, `ci_running`, `ci_passed` | :red_circle: CI failed: 2 of 15 checks (with the failed checks listed), :hourglass_flowing_sand: CI running: 8 of 15 checks done, :large_green_circle: CI passed: 15 checks. Only for your own pull requests |
-| `ready_to_merge` | :tada: Ready to merge, once per head commit, when your pull request is approved and GitHub will merge it |
-| `release`, `other` | :rocket: Released, :bell: and the notification's type |
+| `comment`, `review_comment`, `review_reply` | :speech_balloon: kim commented, kim reviewed `widget.py:3`, kim replied, with the whole comment |
+| `reacted` | :+1: :heart: kim and lee reacted to your comment, on anything of yours, quoting it |
+| `resolved`, `unresolved` | :ballot_box_with_check: greptile-apps resolved their comment `widget.py:3`, on your pull requests and threads you started |
+| `approved`, `changes_requested`, `review_dismissed` | :white_check_mark: kim approved, :warning: kim requested changes, :wastebasket: kim dismissed a review |
+| `review_requested`, `assigned`, `mentioned` | :eyes: kim requested your review (or your team's), :point_right: kim assigned you, :mega: kim mentioned you |
+| `merged`, `closed`, `reopened`, `ready_for_review`, `converted_to_draft` | :twisted_rightwards_arrows: kim merged it, and so on |
+| `renamed`, `base_changed`, `force_pushed`, `edited` | Others changing your pull request, like :pencil2: greptile-apps edited the description |
+| `pushed` | :arrow_up: New commits since your review, on pull requests you've reviewed |
+| `committed` | :arrow_up: kim pushed 2 commits, listing them, when someone else pushes to your pull request |
+| `ci_failed`, `ci_running`, `ci_passed` | :red_circle: CI failed, listing the failing checks, then 2 of 15 checks failed on `abc1234`, on your pull requests when the result changes |
+| `merge_conflict`, `ready_to_merge` | :boom: Merge conflict with the base branch, :tada: Ready to merge, once per head commit |
+| `added_to_merge_queue`, `removed_from_merge_queue`, `auto_merge_enabled`, `auto_merge_disabled` | :no_entry: Removed from the merge queue, with GitHub's reason, and the rest, on your pull requests |
+| `review_request_removed`, `unassigned` | Strikes out the review request or assignment they take back, instead of posting |
+| `review_digest` | :eyes: 3 pull requests waiting on your review, daily |
+| `release`, `other` | :rocket: Released, :bell: and anything else from your inbox |
 
-If polling GitHub fails for 15 minutes, say after the token expires, it posts a warning, and again once it recovers.
+Your own activity is never posted. Neither is `vercel[bot]`'s activity, or reactions from apps, unless you unmute
+them.
 
 ## Setup
 
-1. **GitHub token**: a classic personal access token with the `notifications` and `repo` scopes, or the one the
-   GitHub CLI holds (`gh auth token`). The notifications API doesn't take fine-grained tokens.
+1. **GitHub token**: a classic personal access token with the `notifications`, `repo` and `read:org` scopes, or the
+   one the GitHub CLI holds (`gh auth token`). The notifications API doesn't take fine-grained tokens.
 2. **Slack app**: create one at https://api.slack.com/apps from [slack-app-manifest.yml](slack-app-manifest.yml),
    install it, and copy its bot token (`xoxb-...`). The app can only post: it receives no events, has no commands, and
    nobody can message it. It refuses to start with a token that can do more.
@@ -47,15 +74,14 @@ services:
       GITHUB_TOKEN: ${GITHUB_TOKEN}
       SLACK_TOKEN: ${SLACK_TOKEN}
       SLACK_CHANNEL: U0123456789
+      NOTIFY: '["comment", "review_comment", "review_reply", "approved", "changes_requested", "review_requested", "mentioned", "ci_failed", "ready_to_merge"]'
+      DIGEST__TIMEZONE: America/New_York
     volumes:
       - data:/data
 
 volumes:
   data:
 ```
-
-Or `docker run -d --restart unless-stopped -e GITHUB_TOKEN -e SLACK_TOKEN -e SLACK_CHANNEL=U0123456789 -v
-github-slack-notifications:/data ghcr.io/macwilk/github-slack-notifier:latest`.
 
 `--dry-run --lookback 24h` prints what the last day would have posted, without posting or changing anything.
 
@@ -66,9 +92,10 @@ between nested keys and JSON for lists and maps, or in a `config.yml`: `/data/co
 otherwise `./config.yml`, `$XDG_CONFIG_HOME/github-slack-notifications/config.yml` or `--config path`.
 
 ```sh
-MUTE__KINDS='["ci_running", "edited"]'
-MUTE__REPOS='["acme/noisy"]'
+NOTIFY='["comment", "review_comment", "approved", "ci_failed", "reacted", "resolved"]'
+MUTE__AUTHORS='["vercel[bot]", "dependabot[bot]"]'
 IGNORE_CHECKS='{"acme/app": ["Spell check"]}'
+DIGEST__TIME=08:30
 ```
 
 ## Development
@@ -80,8 +107,8 @@ GITHUB_TOKEN=$(gh auth token) SLACK_TOKEN=x SLACK_CHANNEL=x uv run github-slack-
 ```
 
 Releases: `uv version --bump minor`, commit, then push a `v<version>` tag. The release workflow checks the tag
-matches, publishes the image for amd64 and arm64 to `ghcr.io/macwilk/github-slack-notifier`, and creates the
-GitHub release.
+matches, publishes the image for amd64 and arm64 to `ghcr.io/macwilk/github-slack-notifier`, and creates the GitHub
+release.
 
 ## License
 

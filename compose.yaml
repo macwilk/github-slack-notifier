@@ -8,6 +8,8 @@ services:
       - GITHUB_TOKEN
       - SLACK_TOKEN
       - SLACK_CHANNEL
+      - NOTIFY
+      - DIGEST__TIMEZONE
     volumes:
       - data:/data
 
