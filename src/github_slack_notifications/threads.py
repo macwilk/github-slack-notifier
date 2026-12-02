@@ -1,7 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Annotated, Literal
-lazy from collections.abc import Callable
+from typing import Annotated, Literal, override
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from pydantic.alias_generators import to_camel
@@ -49,7 +48,7 @@ PULL_ITEM_FIELDS = """
 """
 
 THREAD_FIELDS = """
-  url number title state lastEditedAt
+  url number title state updatedAt lastEditedAt
   editor { ...Actor }
   author { ...Actor }
   repository { nameWithOwner url }
@@ -62,7 +61,6 @@ query SyncPullRequest(
   $url: URI!
   $since: DateTime!
   $viewer: String!
-  $after: String
   $items: [PullRequestTimelineItemsItemType!]!
   $timeline: Boolean!
   $ci: Boolean!
@@ -80,11 +78,12 @@ query SyncPullRequest(
       recentCommits: commits(last: 30) @include(if: $commits) {{
         nodes {{ commit {{ oid abbreviatedOid messageHeadline url author {{ name user {{ login }} }} }} }}
       }}
-      commits(last: 1) @include(if: $ci) {{
+      commits(last: 1) {{
         nodes {{
           commit {{
             statusCheckRollup {{
-              contexts(first: 100) {{
+              state
+              contexts(first: 100) @include(if: $ci) {{
                 nodes {{
                   __typename
                   ... on CheckRun {{
@@ -98,7 +97,7 @@ query SyncPullRequest(
           }}
         }}
       }}
-      timelineItems(since: $since, first: 100, after: $after, itemTypes: $items) @include(if: $timeline) {{
+      timelineItems(since: $since, first: 100, itemTypes: $items) @include(if: $timeline) {{
         pageInfo {{ hasNextPage endCursor }}
         nodes {{ {ITEM_FIELDS} {PULL_ITEM_FIELDS} }}
       }}
@@ -112,14 +111,42 @@ ISSUE_QUERY = f"""
 query SyncIssue(
   $url: URI!
   $since: DateTime!
-  $after: String
   $items: [IssueTimelineItemsItemType!]!
   $timeline: Boolean!
 ) {{
   resource(url: $url) {{
     ... on Issue {{
       {THREAD_FIELDS}
-      timelineItems(since: $since, first: 100, after: $after, itemTypes: $items) @include(if: $timeline) {{
+      timelineItems(since: $since, first: 100, itemTypes: $items) @include(if: $timeline) {{
+        pageInfo {{ hasNextPage endCursor }}
+        nodes {{ {ITEM_FIELDS} }}
+      }}
+    }}
+  }}
+}}
+{ACTOR}
+"""
+
+# Pages after the first, asking for the timeline alone.
+PULL_PAGE_QUERY = f"""
+query PullRequestPage($url: URI!, $since: DateTime!, $after: String!, $items: [PullRequestTimelineItemsItemType!]!) {{
+  resource(url: $url) {{
+    ... on PullRequest {{
+      timelineItems(since: $since, first: 100, after: $after, itemTypes: $items) {{
+        pageInfo {{ hasNextPage endCursor }}
+        nodes {{ {ITEM_FIELDS} {PULL_ITEM_FIELDS} }}
+      }}
+    }}
+  }}
+}}
+{ACTOR}
+"""
+
+ISSUE_PAGE_QUERY = f"""
+query IssuePage($url: URI!, $since: DateTime!, $after: String!, $items: [IssueTimelineItemsItemType!]!) {{
+  resource(url: $url) {{
+    ... on Issue {{
+      timelineItems(since: $since, first: 100, after: $after, itemTypes: $items) {{
         pageInfo {{ hasNextPage endCursor }}
         nodes {{ {ITEM_FIELDS} }}
       }}
@@ -179,6 +206,29 @@ class Repo(Node):
     url: str
 
 
+def is_pull(url: str) -> bool:
+    """Tell a pull request's URL from an issue's."""
+    return "/pull/" in url
+
+
+@dataclass(frozen=True)
+class Marks:
+    """What shows a thread has news: when it was updated, its state, and on a pull request its head, CI and merge."""
+
+    updated_at: datetime | None
+    state: str
+    head: str = ""
+    rollup: str = ""
+    mergeable: str = ""
+
+    def signature(self, *, yours: bool) -> str:
+        """Sum the marks up, CI and merge state only on your own pull requests, the only ones they're told on."""
+        updated = self.updated_at.isoformat() if self.updated_at else ""
+        if not yours:
+            return f"{updated}|{self.state}|{self.head}"
+        return f"{updated}|{self.state}|{self.head}|{self.rollup}|{self.mergeable}"
+
+
 class Parent(Node):
     """A pull request or issue, as every event on it names it."""
 
@@ -196,7 +246,6 @@ class Parent(Node):
         return {
             "repo": Link(url=self.repository.url, text=self.repository.name_with_owner),
             "subject": Link(url=self.url, text=f"#{self.number} {self.title}"),
-            "thread": self.url,
             "branch": branch,
         }
 
@@ -371,7 +420,8 @@ class Checks(Node):
 
 
 class Rollup(Node):
-    contexts: Checks
+    state: str = ""
+    contexts: Checks = Checks(nodes=[])
 
 
 class Commit(Node):
@@ -426,12 +476,16 @@ class Verdicts(Node):
 
 class Thread(Parent):
     state: str
+    updated_at: datetime | None = None
     last_edited_at: datetime | None = None
     editor: Actor | None = None
     assignees: Logins
     viewer_subscription: str | None = None
     # None when no kind wanted needs the timeline, so it wasn't asked for.
     timeline_items: Timeline | None = None
+
+    def signature(self, *, yours: bool) -> str:
+        return Marks(self.updated_at, self.state).signature(yours=yours)
 
 
 class PullRequest(Thread):
@@ -450,6 +504,11 @@ class PullRequest(Thread):
     @property
     def rollup(self) -> Rollup | None:
         return self.commits.nodes[-1].commit.status_check_rollup if self.commits.nodes else None
+
+    @override
+    def signature(self, *, yours: bool) -> str:
+        rollup = self.rollup.state if self.rollup else ""
+        return Marks(self.updated_at, self.state, self.head_ref_oid, rollup, self.mergeable).signature(yours=yours)
 
 
 @dataclass(frozen=True)
@@ -493,6 +552,13 @@ _PULL = TypeAdapter(_Resource[PullRequest])
 _ISSUE = TypeAdapter(_Resource[Thread])
 
 
+class _Page(Node):
+    timeline_items: Timeline
+
+
+_PAGE = TypeAdapter(_Resource[_Page])
+
+
 def fetch_pull(gh: GitHub, url: str, since: datetime, viewer: str, asks: Asks) -> PullRequest | None:
     """Fetch a pull request with what's asked for on its timeline since a moment, or None if it's gone."""
     variables: dict[str, JsonValue] = {
@@ -504,7 +570,8 @@ def fetch_pull(gh: GitHub, url: str, since: datetime, viewer: str, asks: Asks) -
         "ci": asks.ci,
         "commits": asks.commits,
     }
-    return _paged(lambda after: gh.graphql(PULL_QUERY, variables | {"after": after}, _PULL).resource)
+    pull = gh.graphql(PULL_QUERY, variables, _PULL).resource
+    return _rest_of_timeline(gh, pull, PULL_PAGE_QUERY, variables)
 
 
 def fetch_issue(gh: GitHub, url: str, since: datetime, asks: Asks) -> Thread | None:
@@ -514,18 +581,20 @@ def fetch_issue(gh: GitHub, url: str, since: datetime, asks: Asks) -> Thread | N
         "items": list(asks.issue_items),
         "timeline": bool(asks.issue_items),
     }
-    return _paged(lambda after: gh.graphql(ISSUE_QUERY, variables | {"after": after}, _ISSUE).resource)
+    issue = gh.graphql(ISSUE_QUERY, variables, _ISSUE).resource
+    return _rest_of_timeline(gh, issue, ISSUE_PAGE_QUERY, variables)
 
 
-def _paged[T: Thread](fetch: Callable[[str | None], T | None]) -> T | None:
-    first = fetch(None)
-    if first is None or first.timeline_items is None:
-        return first
-    timeline = first.timeline_items
-    while timeline.page_info.has_next_page:
-        page = fetch(timeline.page_info.end_cursor)
-        if page is None or page.timeline_items is None:
+def _rest_of_timeline[T: Thread](gh: GitHub, thread: T | None, query: str, variables: dict[str, JsonValue]) -> T | None:
+    """Fetch the pages of a thread's timeline after the first, and add their items to it."""
+    if thread is None or thread.timeline_items is None:
+        return thread
+    paging = {key: variables[key] for key in ("url", "since", "items")}
+    page = thread.timeline_items
+    while page.page_info.has_next_page and page.page_info.end_cursor:
+        more = gh.graphql(query, paging | {"after": page.page_info.end_cursor}, _PAGE).resource
+        if more is None:
             break
-        first.timeline_items.nodes.extend(page.timeline_items.nodes)
-        timeline = page.timeline_items
-    return first
+        thread.timeline_items.nodes.extend(more.timeline_items.nodes)
+        page = more.timeline_items
+    return thread

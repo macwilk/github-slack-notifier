@@ -6,7 +6,7 @@ import pytest
 from pydantic import JsonValue, TypeAdapter
 
 from github_slack_notifications.github import GitHubError, GitHubUnavailableError, web_url
-from tests.support import NOON, fake_github, respond
+from tests.support import NOON, fake_github, notification, respond
 
 RAW = TypeAdapter(JsonValue)
 
@@ -115,26 +115,16 @@ def test_healthy_checks_once_without_retrying() -> None:
     assert naps == []
 
 
-def stub(n: int) -> dict[str, object]:
-    return {
-        "id": str(n),
-        "reason": "comment",
-        "updated_at": "2026-06-01T12:00:00Z",
-        "subject": {"title": "t", "type": "Issue"},
-        "repository": {"full_name": "acme/app", "html_url": "https://github.com/acme/app"},
-    }
-
-
 class TestPoll:
     def test_reads_every_page_and_the_polling_headers(self) -> None:
         def notifications(request: httpx2.Request) -> httpx2.Response:
             if request.url.params.get("page") == "2":
                 assert "If-Modified-Since" not in request.headers, "only the first page is conditional"
-                return respond([stub(2)])
+                return respond([notification(2, "Issue", "t")])
             assert request.headers["If-Modified-Since"] == "then"
             assert request.url.params["since"] == "2026-06-01T12:00:00Z"
             return respond(
-                [stub(1)],
+                [notification(1, "Issue", "t")],
                 headers={
                     "Date": "Mon, 01 Jun 2026 12:05:00 GMT",
                     "Last-Modified": "now",

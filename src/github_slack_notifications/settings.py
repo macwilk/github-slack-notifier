@@ -1,3 +1,4 @@
+import datetime as dt
 import os
 import re
 from functools import cached_property
@@ -55,27 +56,31 @@ class SlackSettings(BaseModel):
 class Digest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    time: str = "09:00"
-    timezone: str = "UTC"
+    time: dt.time = dt.time(9)
+    timezone: ZoneInfo = ZoneInfo("UTC")
     weekdays_only: bool = True
 
-    @field_validator("time")
+    @field_validator("time", mode="before")
     @classmethod
-    def _clock_time(cls, value: str) -> str:
-        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value):
+    def _clock_time(cls, value: object) -> object:
+        # YAML reads an unquoted 9:30 as the number 570, which would pass for 00:09:30.
+        if isinstance(value, dt.time):
+            return value
+        if not isinstance(value, str) or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value):
             msg = f"{value!r} isn't a time like 09:00"
             raise ValueError(msg)
         return value
 
-    @field_validator("timezone")
+    @field_validator("timezone", mode="before")
     @classmethod
-    def _known_zone(cls, value: str) -> str:
+    def _known_zone(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
         try:
-            ZoneInfo(value)
+            return ZoneInfo(value)
         except (ZoneInfoNotFoundError, ValueError) as err:
             msg = f"{value!r} isn't a timezone like America/New_York"
             raise ValueError(msg) from err
-        return value
 
 
 class Settings(BaseSettings):

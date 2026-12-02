@@ -19,7 +19,7 @@ def test_round_trips(tmp_path: Path) -> None:
     )
     state = State(
         bootstrapped=True,
-        threads={PULL: ThreadState(kind="PullRequest", cursor=NOON, seen_at=NOON, slack_ts="1.0")},
+        threads={PULL: ThreadState(cursor=NOON, seen_at=NOON, slack_ts="1.0")},
         outbox=[event],
         delivered={"c1": NOON},
     )

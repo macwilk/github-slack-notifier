@@ -1,5 +1,7 @@
 import logging
+import socket
 import threading
+from contextlib import suppress
 from datetime import datetime, timedelta
 lazy from collections.abc import Callable
 
@@ -11,28 +13,46 @@ from github_slack_notifications.state import Subscription
 
 logger = logging.getLogger(__name__)
 
-EVENT_TYPES = (
-    "com.github.pull_request.review.submitted.v1",
-    "com.github.pull_request.state.changed.v1",
-    "com.github.pull_request.head.changed.v1",
-    "com.github.pull_request.merge_conflict.v1",
-    "com.github.pull_request.check_suite.status.changed.v1",
-)
-# What push speeds up: reviews, pull requests changing state, pushes, conflicts and checks. With none of these
-# wanted, push stays off.
-PUSHED_KINDS = frozenset(
+# Each event type push offers, and the kinds it brings news of.
+PUSHED_BY: dict[str, frozenset[EventKind]] = {
+    "com.github.pull_request.review.submitted.v1": frozenset(
+        {
+            EventKind.APPROVED,
+            EventKind.CHANGES_REQUESTED,
+            EventKind.REVIEW_COMMENT,
+            EventKind.REVIEW_REPLY,
+            EventKind.MENTIONED,
+        }
+    ),
+    "com.github.pull_request.state.changed.v1": frozenset(
+        {
+            EventKind.MERGED,
+            EventKind.CLOSED,
+            EventKind.REOPENED,
+            EventKind.READY_FOR_REVIEW,
+            EventKind.CONVERTED_TO_DRAFT,
+        }
+    ),
+    "com.github.pull_request.head.changed.v1": frozenset(
+        {
+            EventKind.PUSHED,
+            EventKind.COMMITTED,
+            EventKind.FORCE_PUSHED,
+            EventKind.CI_FAILED,
+            EventKind.CI_RUNNING,
+            EventKind.CI_PASSED,
+        }
+    ),
+    "com.github.pull_request.merge_conflict.v1": frozenset({EventKind.MERGE_CONFLICT, EventKind.READY_TO_MERGE}),
+    "com.github.pull_request.check_suite.status.changed.v1": frozenset(
+        {EventKind.CI_FAILED, EventKind.CI_RUNNING, EventKind.CI_PASSED, EventKind.READY_TO_MERGE}
+    ),
+}
+# With none of these wanted, push stays off.
+PUSHED_KINDS = frozenset().union(*PUSHED_BY.values())
+# Told only on your own pull requests, so not worth hearing about on ones you review.
+YOURS_ONLY = frozenset(
     {
-        EventKind.APPROVED,
-        EventKind.CHANGES_REQUESTED,
-        EventKind.REVIEW_COMMENT,
-        EventKind.REVIEW_REPLY,
-        EventKind.MENTIONED,
-        EventKind.MERGED,
-        EventKind.CLOSED,
-        EventKind.REOPENED,
-        EventKind.READY_FOR_REVIEW,
-        EventKind.CONVERTED_TO_DRAFT,
-        EventKind.PUSHED,
         EventKind.COMMITTED,
         EventKind.FORCE_PUSHED,
         EventKind.CI_FAILED,
@@ -51,6 +71,12 @@ RECONNECT_DELAYS = (1.0, 2.0, 5.0, 10.0, 30.0)
 # "We do not care." - Coach Michael Pettaway Tomlin
 AS_GITHUB_CLI = {"User-Agent": "GitHub CLI 2.106.0"}
 STREAM_READ_TIMEOUT = 300.0
+
+
+def event_types(wanted: frozenset[EventKind], *, yours: bool) -> list[str]:
+    """Pick the event types worth hearing on a pull request: ones bringing news of a wanted kind it can have."""
+    kinds = wanted if yours else wanted - YOURS_ONLY
+    return [event_type for event_type, brings in PUSHED_BY.items() if brings & kinds]
 
 
 class Stream(threading.Thread):
@@ -73,28 +99,33 @@ class Stream(threading.Thread):
         self._transport = transport
         self._stopping = threading.Event()
         self._connected = False
+        self._response: httpx2.Response | None = None
 
     def stop(self) -> None:
         self._stopping.set()
+        # A read waits for data up to the read timeout, and closing the response doesn't wake it. Shutting the
+        # socket down does, so the connection goes now.
+        if (response := self._response) is not None:
+            with suppress(KeyError, AttributeError, OSError):
+                response.extensions["network_stream"].get_extra_info("socket").shutdown(socket.SHUT_RDWR)
 
     def run(self) -> None:
         failures = 0
-        while not self._stopping.is_set():
-            try:
-                self._listen()
-                failures = 0
-            except (httpx2.HTTPError, GitHubError) as err:
-                logger.debug("push stream for %s dropped: %s", self.pull_url, err)
-                failures += 1
-            self._stopping.wait(RECONNECT_DELAYS[min(failures, len(RECONNECT_DELAYS) - 1)])
-
-    def _listen(self) -> None:
-        headers = {"Authorization": f"Bearer {self._token}", "Accept": "text/event-stream", **AS_GITHUB_CLI}
         timeout = httpx2.Timeout(10, read=STREAM_READ_TIMEOUT)
-        with (
-            httpx2.Client(transport=self._transport, timeout=timeout) as client,
-            client.stream("GET", self.events_url, headers=headers) as response,
-        ):
+        with httpx2.Client(transport=self._transport, timeout=timeout) as client:
+            while not self._stopping.is_set():
+                try:
+                    self._listen(client)
+                    failures = 0
+                except (httpx2.HTTPError, GitHubError) as err:
+                    logger.debug("push stream for %s dropped: %s", self.pull_url, err)
+                    failures += 1
+                self._stopping.wait(RECONNECT_DELAYS[min(failures, len(RECONNECT_DELAYS) - 1)])
+
+    def _listen(self, client: httpx2.Client) -> None:
+        headers = {"Authorization": f"Bearer {self._token}", "Accept": "text/event-stream", **AS_GITHUB_CLI}
+        with client.stream("GET", self.events_url, headers=headers) as response:
+            self._response = response
             if response.is_error:
                 msg = f"{response.status_code} {response.reason_phrase}"
                 raise GitHubError(msg)
@@ -132,21 +163,22 @@ class Push:
         self._streams: dict[str, Stream] = {}
         self._refused_until: datetime | None = None
 
-    def maintain(self, wanted: set[str], subscriptions: dict[str, Subscription], now: datetime) -> None:
-        """Subscribe to the wanted pull requests, renew expiring subscriptions and drop the rest."""
+    def maintain(self, wanted: dict[str, list[str]], subscriptions: dict[str, Subscription], now: datetime) -> None:
+        """Subscribe to the wanted pull requests for their event types, renew expiring ones and drop the rest."""
         if not self._enabled:
             return
-        for url in set(subscriptions) - wanted:
+        for url in set(subscriptions) - set(wanted):
             self._drop(url, subscriptions)
         if self._refused_until and now < self._refused_until:
             return
-        for url in sorted(wanted):
+        for url, event_types in sorted(wanted.items()):
             current = subscriptions.get(url)
-            if current is None or current.expires_at - now < RENEW_BEFORE:
+            stale = current is not None and current.event_types != event_types
+            if current is None or stale or current.expires_at - now < RENEW_BEFORE:
                 if current is not None:
                     self._drop(url, subscriptions)
                 try:
-                    subscriptions[url] = self._subscribe(url)
+                    subscriptions[url] = self._subscribe(url, event_types)
                     logger.info("listening for pushed events on %s", url)
                 except GitHubUnavailableError:
                     raise
@@ -167,14 +199,14 @@ class Push:
         for stream in self._streams.values():
             stream.stop()
 
-    def _subscribe(self, url: str) -> Subscription:
+    def _subscribe(self, url: str, event_types: list[str]) -> Subscription:
         response = self._gh.request(
             "POST",
             f"{API_URL}/event-subscriptions",
             headers=AS_GITHUB_CLI,
-            json={"resource_url": url, "event_types": list(EVENT_TYPES)},
+            json={"resource_url": url, "event_types": list(event_types)},
         )
-        return Subscription.model_validate_json(response.content)
+        return Subscription.model_validate_json(response.content).model_copy(update={"event_types": event_types})
 
     def _listen(self, url: str, subscription: Subscription) -> None:
         stream = self._streams.get(url)

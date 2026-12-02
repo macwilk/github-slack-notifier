@@ -1,6 +1,7 @@
 import re
 import time
 from dataclasses import dataclass
+from typing import NamedTuple
 lazy from collections.abc import Callable
 
 import httpx2
@@ -29,50 +30,62 @@ MESSAGE_ERRORS = frozenset(
 
 RED, GREEN, PURPLE, BLUE, YELLOW, GREY = "#cf222e", "#1a7f37", "#8250df", "#0969da", "#bf8700", "#6e7781"
 
-# How each kind reads under the title: the emoji, the line, and the color of the bar beside the message.
-# {who} is the actor and {by} names them only when there is one, {verb:...} links its words to the comment, review
-# or checks, {target} is what it was done to, {location} is the file and line, and {detail} is the kind's extra,
-# like "and 2 more comments". Reactions have no emoji of their own: the line starts with theirs.
-LAYOUTS: dict[EventKind, tuple[str, str, str]] = {
-    EventKind.COMMENT: (":speech_balloon:", "{who} {verb:commented}", BLUE),
-    EventKind.REVIEW_COMMENT: (":speech_balloon:", "{who} {verb:reviewed} {location} {detail}", BLUE),
-    EventKind.REVIEW_REPLY: (":leftwards_arrow_with_hook:", "{who} {verb:replied} {location}", BLUE),
-    EventKind.APPROVED: (":white_check_mark:", "{who} {verb:approved}", GREEN),
-    EventKind.CHANGES_REQUESTED: (":warning:", "{who} {verb:requested changes} {location} {detail}", RED),
-    EventKind.REVIEW_DISMISSED: (":wastebasket:", "{who} dismissed a review", GREY),
-    EventKind.RESOLVED: (":ballot_box_with_check:", "{who} resolved {verb:{target}} {location}", GREEN),
-    EventKind.UNRESOLVED: (":arrows_counterclockwise:", "{verb:{target}} {location} was unresolved", YELLOW),
-    EventKind.REACTED: ("", "{detail} {who} reacted to {verb:{target}} {location}", PURPLE),
-    EventKind.REVIEW_REQUESTED: (":eyes:", "{who} requested {target}", YELLOW),
-    EventKind.ASSIGNED: (":point_right:", "{who} assigned you", YELLOW),
-    EventKind.MENTIONED: (":mega:", "{who} {verb:mentioned you}", YELLOW),
-    EventKind.MERGED: (":twisted_rightwards_arrows:", "{who} merged it", PURPLE),
-    EventKind.CLOSED: (":no_entry_sign:", "{who} closed it", GREY),
-    EventKind.REOPENED: (":recycle:", "{who} reopened it", GREEN),
-    EventKind.READY_FOR_REVIEW: (":arrow_forward:", "{who} marked it ready for review", BLUE),
-    EventKind.CONVERTED_TO_DRAFT: (":construction:", "{who} converted it to a draft", GREY),
-    EventKind.RENAMED: (":pencil2:", "{who} renamed it", GREY),
-    EventKind.BASE_CHANGED: (":arrow_right_hook:", "{who} changed the base branch", GREY),
-    EventKind.FORCE_PUSHED: (":arrow_up:", "{who} force-pushed", GREY),
-    EventKind.PUSHED: (":arrow_up:", "{verb:New commits} since your review", BLUE),
-    EventKind.COMMITTED: (":arrow_up:", "{who} {verb:pushed} {detail}", BLUE),
-    EventKind.EDITED: (":pencil2:", "{who} edited the description", GREY),
-    EventKind.CI_FAILED: (":red_circle:", "{verb:CI failed}", RED),
-    EventKind.CI_RUNNING: (":hourglass_flowing_sand:", "{verb:CI is running}", YELLOW),
-    EventKind.CI_PASSED: (":large_green_circle:", "{verb:CI passed}", GREEN),
-    EventKind.MERGE_CONFLICT: (":boom:", "{verb:Merge conflict} with the base branch", RED),
-    EventKind.READY_TO_MERGE: (":tada:", "{verb:Ready to merge}", GREEN),
-    EventKind.ADDED_TO_MERGE_QUEUE: (":vertical_traffic_light:", "Added to the merge queue{by}", BLUE),
-    EventKind.REMOVED_FROM_MERGE_QUEUE: (":no_entry:", "Removed from the merge queue{by}", RED),
-    EventKind.AUTO_MERGE_ENABLED: (":robot_face:", "Auto-merge turned on{by}", BLUE),
-    EventKind.AUTO_MERGE_DISABLED: (":octagonal_sign:", "Auto-merge turned off{by}", YELLOW),
-    EventKind.REVIEW_REQUEST_REMOVED: (":heavy_multiplication_x:", "{who} withdrew the review request", GREY),
-    EventKind.UNASSIGNED: (":heavy_multiplication_x:", "{who} unassigned you", GREY),
-    EventKind.RELEASE: (":rocket:", "Released", PURPLE),
-    EventKind.REVIEW_DIGEST: (":eyes:", "{verb:{detail} waiting on your review}", YELLOW),
-    EventKind.OTHER: (":bell:", "{detail}", GREY),
+
+class Layout(NamedTuple):
+    """How a kind reads: its emoji, its line under the title, the color of its bar, and its small print.
+
+    In the line and small print, {who} is the actor and {by} names them only when there is one, {verb:...} links
+    its words to the comment, review or checks, {target} is what it was done to ({Target} where it opens the line),
+    {location} is the file and line, {detail} is the kind's extra, like "and 2 more comments", and {on_commit} names
+    the head commit. Reactions have no emoji of their own: the line starts with theirs. The branches always close
+    the small print.
+    """
+
+    emoji: str
+    line: str
+    color: str
+    small: str = ""
+
+
+LAYOUTS: dict[EventKind, Layout] = {
+    EventKind.COMMENT: Layout(":speech_balloon:", "{who} {verb:commented}", BLUE),
+    EventKind.REVIEW_COMMENT: Layout(":speech_balloon:", "{who} {verb:reviewed} {location} {detail}", BLUE),
+    EventKind.REVIEW_REPLY: Layout(":leftwards_arrow_with_hook:", "{who} {verb:replied} {location}", BLUE),
+    EventKind.APPROVED: Layout(":white_check_mark:", "{who} {verb:approved}", GREEN),
+    EventKind.CHANGES_REQUESTED: Layout(":warning:", "{who} {verb:requested changes} {location} {detail}", RED),
+    EventKind.REVIEW_DISMISSED: Layout(":wastebasket:", "{who} dismissed a review", GREY),
+    EventKind.RESOLVED: Layout(":ballot_box_with_check:", "{who} resolved {verb:{target}} {location}", GREEN),
+    EventKind.UNRESOLVED: Layout(":arrows_counterclockwise:", "{verb:{Target}} {location} was unresolved", YELLOW),
+    EventKind.REACTED: Layout("", "{detail} {who} reacted to {verb:{target}} {location}", PURPLE),
+    EventKind.REVIEW_REQUESTED: Layout(":eyes:", "{who} requested {target}", YELLOW),
+    EventKind.ASSIGNED: Layout(":point_right:", "{who} assigned you", YELLOW),
+    EventKind.MENTIONED: Layout(":mega:", "{who} {verb:mentioned you}", YELLOW),
+    EventKind.MERGED: Layout(":twisted_rightwards_arrows:", "{who} merged it", PURPLE),
+    EventKind.CLOSED: Layout(":no_entry_sign:", "{who} closed it", GREY),
+    EventKind.REOPENED: Layout(":recycle:", "{who} reopened it", GREEN),
+    EventKind.READY_FOR_REVIEW: Layout(":arrow_forward:", "{who} marked it ready for review", BLUE),
+    EventKind.CONVERTED_TO_DRAFT: Layout(":construction:", "{who} converted it to a draft", GREY),
+    EventKind.RENAMED: Layout(":pencil2:", "{who} renamed it", GREY),
+    EventKind.BASE_CHANGED: Layout(":arrow_right_hook:", "{who} changed the base branch", GREY),
+    EventKind.FORCE_PUSHED: Layout(":arrow_up:", "{who} force-pushed", GREY),
+    EventKind.PUSHED: Layout(":arrow_up:", "{verb:New commits} since your review", BLUE),
+    EventKind.COMMITTED: Layout(":arrow_up:", "{who} {verb:pushed} {detail}", BLUE),
+    EventKind.EDITED: Layout(":pencil2:", "{who} edited the description", GREY),
+    EventKind.CI_FAILED: Layout(":red_circle:", "{verb:CI failed}", RED, "{detail} failed{on_commit}"),
+    EventKind.CI_RUNNING: Layout(":hourglass_flowing_sand:", "{verb:CI is running}", YELLOW, "{detail}{on_commit}"),
+    EventKind.CI_PASSED: Layout(":large_green_circle:", "{verb:CI passed}", GREEN, "{detail} passed{on_commit}"),
+    EventKind.MERGE_CONFLICT: Layout(":boom:", "{verb:Merge conflict} with the base branch", RED),
+    EventKind.READY_TO_MERGE: Layout(":tada:", "{verb:Ready to merge}", GREEN),
+    EventKind.ADDED_TO_MERGE_QUEUE: Layout(":vertical_traffic_light:", "Added to the merge queue{by}", BLUE),
+    EventKind.REMOVED_FROM_MERGE_QUEUE: Layout(":no_entry:", "Removed from the merge queue{by}", RED),
+    EventKind.AUTO_MERGE_ENABLED: Layout(":robot_face:", "Auto-merge turned on{by}", BLUE),
+    EventKind.AUTO_MERGE_DISABLED: Layout(":octagonal_sign:", "Auto-merge turned off{by}", YELLOW),
+    EventKind.REVIEW_REQUEST_REMOVED: Layout(":heavy_multiplication_x:", "{who} withdrew the review request", GREY),
+    EventKind.UNASSIGNED: Layout(":heavy_multiplication_x:", "{who} unassigned you", GREY),
+    EventKind.RELEASE: Layout(":rocket:", "Released", PURPLE),
+    EventKind.REVIEW_DIGEST: Layout(":eyes:", "{verb:{detail} waiting on your review}", YELLOW),
+    EventKind.OTHER: Layout(":bell:", "{detail}", GREY),
 }
-CI_OUTCOMES = {EventKind.CI_FAILED: "failed", EventKind.CI_PASSED: "passed", EventKind.CI_RUNNING: ""}
 _PULL_NUMBER = re.compile(r"(#\d+)\s+(.*)", re.DOTALL)
 _VERB = re.compile(r"\{verb:([^}]*)\}")
 
@@ -117,10 +130,6 @@ def mrkdwn(markdown: str) -> str:
     return text.replace("**", "")
 
 
-def display_name(login: str) -> str:
-    return login.removesuffix("[bot]")
-
-
 def _title(e: Event) -> str:
     """Bold title of the pull request or issue, linked on its number alone."""
     if (pull := _PULL_NUMBER.fullmatch(e.subject.text)) and e.subject.url:
@@ -130,22 +139,25 @@ def _title(e: Event) -> str:
 
 
 def _line(e: Event) -> str:
-    emoji, _, _ = LAYOUTS[e.kind]
-    return f"{emoji} {_sentence(e)}" if emoji else _sentence(e)
+    layout = LAYOUTS[e.kind]
+    line = _fill(layout.line, e)
+    return f"{layout.emoji} {line}" if layout.emoji else line
 
 
-def _sentence(e: Event) -> str:
-    _, template, _ = LAYOUTS[e.kind]
-    who = f"*{escape(display_name(e.actor))}*"
+def _fill(template: str, e: Event) -> str:
+    who = f"*{escape(e.actor)}*"
     filled = (
         template.replace("{who}", who)
         .replace("{by}", f" by {who}" if e.actor else "")
         .replace("{target}", escape(e.target))
+        .replace("{Target}", escape(e.target[:1].upper() + e.target[1:]))
         .replace("{location}", f"`{e.location}`" if e.location else "")
         .replace("{detail}", escape(e.detail))
+        .replace("{on_commit}", f" on `{e.commit}`" if e.commit else "")
     )
     filled = _VERB.sub(lambda m: link(Link(url=e.url, text=m[1])), filled)
-    return " ".join(filled.split())
+    # Apps go by their plain names. No login has brackets, so only an app's suffix matches.
+    return " ".join(filled.replace("[bot]", "").split())
 
 
 def _links(e: Event) -> str:
@@ -153,16 +165,9 @@ def _links(e: Event) -> str:
 
 
 def _context(e: Event) -> str:
-    """Say how the checks stand on which commit, for CI, then which branch merges into which."""
-    parts = []
-    if e.kind in CI_OUTCOMES:
-        outcome = CI_OUTCOMES[e.kind]
-        parts.append(
-            " ".join(part for part in (escape(e.detail), outcome, f"on `{e.commit}`" if e.commit else "") if part)
-        )
-    if e.branch:
-        parts.append(escape(e.branch))
-    return " · ".join(parts)
+    """Give the small print: the kind's own, like how the checks stand, then which branch merges into which."""
+    parts = [_fill(LAYOUTS[e.kind].small, e), escape(e.branch)]
+    return " · ".join(part for part in parts if part)
 
 
 def _plain(slack_text: str) -> str:
@@ -202,7 +207,7 @@ def render(e: Event) -> Message:
         sections.append(mrkdwn(e.excerpt))
     if e.details:
         sections.append(_links(e))
-    _, _, color = LAYOUTS[e.kind]
+    color = LAYOUTS[e.kind].color
     text = _plain(f"{line} · {title}" if title else line)
     return Message(text=text, color=color, sections=tuple(sections), context=_context(e))
 
@@ -218,7 +223,9 @@ def struck(posted: Event, withdrawal: Event) -> Message:
     """Strike out a post that no longer holds, like a review request taken back, saying who took it back."""
     original = render(posted)
     sections = tuple(f"~{section}~" for section in original.sections)
-    return Message(text=original.text, color=GREY, sections=sections, context=_sentence(withdrawal))
+    return Message(
+        text=original.text, color=GREY, sections=sections, context=_fill(LAYOUTS[withdrawal.kind].line, withdrawal)
+    )
 
 
 class Slack:
@@ -241,11 +248,11 @@ class Slack:
 
     def check_post_only(self) -> None:
         """Fail unless the token can only post, so the app can't read or answer anything in Slack."""
-        response = self._call("/auth.test", {})
-        if "x-oauth-scopes" not in response.headers:
+        _, headers = self._call("/auth.test", {})
+        if "x-oauth-scopes" not in headers:
             msg = "slack: auth.test didn't report the token's scopes"
             raise SlackError(msg)
-        scopes = {s.strip() for s in response.headers["x-oauth-scopes"].split(",") if s.strip()}
+        scopes = {s.strip() for s in headers["x-oauth-scopes"].split(",") if s.strip()}
         if extra := scopes - POST_SCOPES:
             msg = f"slack: the token can do more than post ({', '.join(sorted(extra))}); give the app only chat:write"
             raise SlackError(msg)
@@ -267,16 +274,16 @@ class Slack:
             message["icon_url"] = self.settings.icon_url
         elif self.settings.icon_emoji:
             message["icon_emoji"] = self.settings.icon_emoji
-        reply = _Reply.model_validate_json(self._call("/chat.postMessage", message).content)
+        reply, _ = self._call("/chat.postMessage", message)
         return Sent(channel=reply.channel, ts=reply.ts)
 
     def update(self, sent: Sent, content: Message) -> None:
         self._call("/chat.update", {"channel": sent.channel, "ts": sent.ts, **_content(content)})
 
-    def _call(self, path: str, body: dict[str, JsonValue]) -> httpx2.Response:
+    def _call(self, path: str, body: dict[str, JsonValue]) -> tuple[_Reply, httpx2.Headers]:
         return retrying(lambda: self._send(path, body), self._sleep)
 
-    def _send(self, path: str, body: dict[str, JsonValue]) -> httpx2.Response:
+    def _send(self, path: str, body: dict[str, JsonValue]) -> tuple[_Reply, httpx2.Headers]:
         try:
             response = self._http.post(path, json=body)
         except httpx2.TransportError as err:
@@ -294,4 +301,4 @@ class Slack:
         if not reply.ok:
             msg = f"slack: {reply.error}"
             raise SlackError(msg) if reply.error in MESSAGE_ERRORS else SlackUnavailableError(msg)
-        return response
+        return reply, response.headers

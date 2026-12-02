@@ -129,6 +129,43 @@ def review_comment(
     }
 
 
+def page(nodes: list[dict[str, object]], *, next_cursor: str | None = None) -> dict[str, object]:
+    """Build one page of a GraphQL connection, the last unless next_cursor says where the next starts."""
+    return {"pageInfo": {"hasNextPage": next_cursor is not None, "endCursor": next_cursor}, "nodes": nodes}
+
+
+def found_pull(rollup: str = "SUCCESS", **fields: object) -> dict[str, object]:
+    """Build PR 7 as a discovery search finds it: open, at head abc, with its CI rollup's state."""
+    return {
+        "__typename": "PullRequest",
+        "url": PULL,
+        "updatedAt": iso(NOON),
+        "state": "OPEN",
+        "headRefOid": "abc",
+        "mergeable": "MERGEABLE",
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": rollup}}}]},
+        **fields,
+    }
+
+
+def waiting(number: int, created: datetime = NOON) -> dict[str, object]:
+    """Build a pull request by kim waiting on your review, as the digest's search finds it."""
+    return parent(number, author="kim") | {"title": f"Change {number}", "createdAt": iso(created)}
+
+
+def notification(
+    n: int | str, subject_type: str, title: str = "", url: str | None = None, **fields: object
+) -> dict[str, object]:
+    """Build an inbox notification on acme/app, about a comment unless fields say otherwise."""
+    return {
+        "id": str(n),
+        "reason": "comment",
+        "updated_at": NOON.isoformat(),
+        "subject": {"title": title, "type": subject_type, "url": url},
+        "repository": {"full_name": REPO, "html_url": f"https://github.com/{REPO}"},
+    } | fields
+
+
 def pushed(oid: str, login: str) -> dict[str, object]:
     """Build a commit on a pull request's branch, written by an app when the login ends in [bot]."""
     author = (
@@ -260,7 +297,7 @@ def pull(
                 }
             ]
         },
-        "timelineItems": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": items or []},
+        "timelineItems": page(items or []),
         **fields,
     }
 
@@ -278,6 +315,6 @@ def issue(*, items: list[dict[str, object]] | None = None, **fields: object) -> 
         "repository": {"nameWithOwner": REPO, "url": f"https://github.com/{REPO}"},
         "assignees": {"nodes": []},
         "viewerSubscription": "UNSUBSCRIBED",
-        "timelineItems": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": items or []},
+        "timelineItems": page(items or []),
         **fields,
     }

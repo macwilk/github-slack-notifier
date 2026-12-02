@@ -3,20 +3,7 @@ import json
 lazy import httpx2
 
 from github_slack_notifications.discover import discover
-from tests.support import NOON, PULL, fake_github, respond
-
-
-def found_pull(rollup: str = "SUCCESS", **fields: object) -> dict[str, object]:
-    return {
-        "__typename": "PullRequest",
-        "url": PULL,
-        "updatedAt": NOON.isoformat(),
-        "state": "OPEN",
-        "headRefOid": "abc",
-        "mergeable": "MERGEABLE",
-        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": rollup}}}]},
-        **fields,
-    }
+from tests.support import NOON, PULL, fake_github, found_pull, page, respond
 
 
 def test_runs_each_search_and_merges_the_results() -> None:
@@ -25,7 +12,7 @@ def test_runs_each_search_and_merges_the_results() -> None:
     def search(request: httpx2.Request) -> httpx2.Response:
         query = json.loads(request.content)["variables"]["query"]
         queries.append(query)
-        nodes = [found_pull()] if "author:@me" in query else []
+        nodes: list[dict[str, object]] = [found_pull()] if "author:@me" in query else []
         if query.startswith("involves:@me"):
             nodes = [
                 {
@@ -36,7 +23,7 @@ def test_runs_each_search_and_merges_the_results() -> None:
                 },
                 {"__typename": "Discussion"},
             ]
-        return respond({"data": {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}})
+        return respond({"data": {"search": page(nodes)}})
 
     found = discover(fake_github({"graphql:Discover": search}), NOON)
     assert queries == [
@@ -51,11 +38,9 @@ def test_runs_each_search_and_merges_the_results() -> None:
 def test_follows_pages() -> None:
     def search(request: httpx2.Request) -> httpx2.Response:
         after = json.loads(request.content)["variables"]["after"]
-        if after is None:
-            page = {"pageInfo": {"hasNextPage": True, "endCursor": "c1"}, "nodes": [found_pull()]}
-        else:
-            page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [found_pull(url=f"{PULL}0")]}
-        return respond({"data": {"search": page}})
+        first = after is None
+        results = page([found_pull()], next_cursor="c1") if first else page([found_pull(url=f"{PULL}0")])
+        return respond({"data": {"search": results}})
 
     assert len(discover(fake_github({"graphql:Discover": search}), NOON)) == 2
 
@@ -66,7 +51,7 @@ def signature(query_finding_it: str, rollup: str = "SUCCESS", **fields: object) 
     def search(request: httpx2.Request) -> httpx2.Response:
         query = json.loads(request.content)["variables"]["query"]
         nodes = [found_pull(rollup, **fields)] if query_finding_it in query else []
-        return respond({"data": {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}})
+        return respond({"data": {"search": page(nodes)}})
 
     return discover(fake_github({"graphql:Discover": search}), NOON)[PULL].signature
 
@@ -91,6 +76,6 @@ def test_your_own_pull_request_stays_yours_when_another_search_finds_it_too() ->
     def search(request: httpx2.Request) -> httpx2.Response:
         query = json.loads(request.content)["variables"]["query"]
         nodes = [found_pull()] if "author:@me" in query or query.startswith("involves:@me") else []
-        return respond({"data": {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}})
+        return respond({"data": {"search": page(nodes)}})
 
     assert discover(fake_github({"graphql:Discover": search}), NOON)[PULL].mine

@@ -77,5 +77,3 @@ class Event(BaseModel):
     repo: Link
     subject: Link
     details: list[Link] = Field(default_factory=list)
-    # The pull request or issue whose Slack thread the event belongs in, if any.
-    thread: str = ""

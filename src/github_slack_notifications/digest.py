@@ -1,5 +1,4 @@
-from datetime import date, datetime, time
-from zoneinfo import ZoneInfo
+lazy from datetime import date, datetime
 
 from pydantic import TypeAdapter
 
@@ -33,16 +32,15 @@ _SEARCH = TypeAdapter(Searched[_Waiting])
 
 def local_date(now: datetime, settings: Digest) -> date:
     """Give the day it is where the digest goes out, which counts as the day it was sent."""
-    return now.astimezone(ZoneInfo(settings.timezone)).date()
+    return now.astimezone(settings.timezone).date()
 
 
 def due(now: datetime, settings: Digest, last_sent: date | None) -> bool:
     """Whether the digest should go out now: past its time today, on a day it runs, and not sent yet today."""
-    local = now.astimezone(ZoneInfo(settings.timezone))
+    local = now.astimezone(settings.timezone)
     if settings.weekdays_only and local.weekday() >= SATURDAY:
         return False
-    hour, minute = (int(part) for part in settings.time.split(":"))
-    return local.time() >= time(hour, minute) and last_sent != local_date(now, settings)
+    return local.time() >= settings.time and last_sent != local_date(now, settings)
 
 
 def review_digest(gh: GitHub, now: datetime) -> Event | None:

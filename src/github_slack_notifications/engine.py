@@ -2,6 +2,7 @@ import logging
 import queue
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
@@ -10,18 +11,18 @@ lazy import threading
 lazy from collections.abc import Callable
 
 import httpx2
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from github_slack_notifications.digest import due, local_date, review_digest
 from github_slack_notifications.discover import Found, discover
 from github_slack_notifications.events import NEEDS_THREADS, WITHDRAWS, EventKind
 from github_slack_notifications.github import FETCH_ERRORS, GitHub, GitHubError, GitHubUnavailableError
 from github_slack_notifications.inbox import read_inbox
-from github_slack_notifications.push import PUSHED_KINDS, Push
+from github_slack_notifications.push import PUSHED_KINDS, Push, event_types
 from github_slack_notifications.slack import Sent, Slack, SlackError, SlackUnavailableError, escape, render, struck
 from github_slack_notifications.state import Posted, State, StateError, ThreadState, Watch
-from github_slack_notifications.threads import Node, fetch_issue, fetch_pull
-from github_slack_notifications.updates import Rules, Viewer, asks_for, updates
+from github_slack_notifications.threads import Thread, fetch_issue, fetch_pull, is_pull
+from github_slack_notifications.updates import Rules, Viewer, asks_for, fetch_viewer, updates
 from github_slack_notifications.watch import Lens, changed, details, look
 lazy from github_slack_notifications.events import Event
 lazy from github_slack_notifications.settings import Settings
@@ -34,6 +35,8 @@ FIRST_DISCOVERY = timedelta(days=7)
 DISCOVERY_OVERLAP = timedelta(minutes=10)
 # Open threads are fetched this often even when discovery sees no change, as a backstop.
 REFRESH_EVERY = timedelta(minutes=30)
+# Threads fetched at once. GitHub asks for few concurrent requests, and a handful clears a backlog quickly.
+FETCHERS = 4
 FORGET_CLOSED_AFTER = timedelta(days=2)
 FORGET_UNSEEN_AFTER = timedelta(days=3)
 # While GitHub is down, how often to check whether it's back.
@@ -44,38 +47,13 @@ ALERT_AFTER = timedelta(minutes=15)
 # What a cycle can fail with and still be worth trying again. Anything else is a bug and stops the process.
 RECOVERABLE = (GitHubError, SlackError, StateError, httpx2.HTTPError, ValidationError, OSError)
 
-TEAMS_QUERY = """
-query Teams($login: String!) {
-  viewer { organizations(first: 100) { nodes { teams(first: 100, userLogins: [$login]) { nodes { combinedSlug } } } } }
-}
-"""
 
-
-class _Team(Node):
-    combined_slug: str
-
-
-class _Teams(Node):
-    nodes: list[_Team]
-
-
-class _Organization(Node):
-    teams: _Teams
-
-
-class _Organizations(Node):
-    nodes: list[_Organization]
-
-
-class _ViewerNode(Node):
-    organizations: _Organizations
-
-
-class _TeamsData(Node):
-    viewer: _ViewerNode
-
-
-_TEAMS = TypeAdapter(_TeamsData)
+@dataclass(frozen=True)
+class _Fetched:
+    # How the thread stood before, and as fetched now: None if it's gone, or if fetching failed.
+    previous: ThreadState
+    thread: Thread | None
+    failed: bool = False
 
 
 def _post_key(kind: EventKind, reviewer: str) -> str:
@@ -139,16 +117,7 @@ class Engine:
 
     @cached_property
     def viewer(self) -> Viewer:
-        login = self.github.login
-        try:
-            orgs = self.github.graphql(TEAMS_QUERY, {"login": login}, _TEAMS).viewer.organizations.nodes
-            teams = frozenset(team.combined_slug.lower() for org in orgs for team in org.teams.nodes)
-        except GitHubUnavailableError:
-            raise
-        except FETCH_ERRORS as err:
-            logger.warning("couldn't read your teams, so team mentions and requests won't count: %s", err)
-            teams = frozenset()
-        return Viewer(login=login, teams=teams)
+        return fetch_viewer(self.github)
 
     def run(self, stopping: threading.Event) -> None:
         """Sync once a minute and whenever push brings news, until stopped, riding out GitHub and Slack outages."""
@@ -207,19 +176,22 @@ class Engine:
             new_since = self.state.discovered_at - DISCOVERY_OVERLAP
         else:
             new_since = now
-        own_branches = {(_repo_of(url), t.head_ref) for url, t in self.state.threads.items() if t.mine and t.open}
-
-        inbox = read_inbox(self.github, self.state, self.settings, own_branches, now)
-        events = list(inbox.events)
+        inbox = read_inbox(self.github, self.state, self.settings, self.wanted, now)
+        events: list[Event] = []
         due_now: set[str] = set()
         if self.wanted & NEEDS_THREADS:
             since = self.state.discovered_at - DISCOVERY_OVERLAP if self.state.discovered_at else now - FIRST_DISCOVERY
             found = discover(self.github, since)
             surfaced = inbox.threads | set(found)
             due_now = self._due(found, inbox.threads, now)
-            for url in due_now:
-                events += self._sync(url, found.get(url), new_since, now, seen=url in surfaced)
+            if silent:
+                # The first run only takes stock, and nothing is ever told about what had already closed.
+                due_now = {url for url in due_now if (f := found.get(url)) is None or f.state == "OPEN"}
+            for url, fetched in self._fetch_all(due_now, new_since, now):
+                events += self._apply(url, found.get(url), fetched, now, seen=url in surfaced)
             events += self._watch(now)
+        # Only now, with this cycle's threads synced, is it known which branches tell their own CI.
+        events += self._uncovered(inbox.events)
         self.state.discovered_at = now
         queued = self._queue(events, now, silent=silent)
         if due_now or queued:
@@ -227,12 +199,17 @@ class Engine:
 
         if not self.dry_run:
             self._forget(now)
-            self.push.maintain(self._push_wanted(), self.state.subscriptions, now)
+            self.push.maintain(self._subscriptions_wanted(), self.state.subscriptions, now)
             self._review_digest(now)
             self.state.bootstrapped = True
             self.save()
             if self.settings.mark_read:
                 self._mark_read(inbox.to_mark_read)
+
+    def _uncovered(self, inbox_events: list[Event]) -> list[Event]:
+        """Leave out workflow failures on the branches of pull requests whose cards tell their CI."""
+        covered = {(_repo_of(url), t.head_ref) for url, t in self.state.threads.items() if t.tells_ci}
+        return [e for e in inbox_events if e.kind is not EventKind.CI_FAILED or (e.repo.text, e.branch) not in covered]
 
     def sync_pushed(self, urls: set[str]) -> None:
         now = self.clock()
@@ -256,34 +233,47 @@ class Engine:
         return due_now
 
     def _sync(self, url: str, found: Found | None, new_since: datetime, now: datetime, *, seen: bool) -> list[Event]:
-        viewer = self.viewer
+        return self._apply(url, found, self._fetch(url, new_since, now), now, seen=seen)
+
+    def _fetch_all(self, urls: set[str], new_since: datetime, now: datetime) -> list[tuple[str, _Fetched]]:
+        """Fetch threads a few at a time, in a steady order. An outage anywhere stops the lot."""
+        ordered = sorted(urls)
+        with ThreadPoolExecutor(max_workers=FETCHERS) as pool:
+            fetched = pool.map(lambda url: self._fetch(url, new_since, now), ordered)
+            return list(zip(ordered, fetched, strict=True))
+
+    def _fetch(self, url: str, new_since: datetime, now: datetime) -> _Fetched:
+        """Fetch a thread as it stands now, reading state but changing none of it, so several can run at once."""
         previous = self.state.threads.get(url)
         # CI and pushed commits are only told on your own pull requests, so others' aren't asked for.
         asks = self.asks if previous is None or previous.mine else replace(self.asks, ci=False, commits=False)
         if previous is None:
-            kind = found.typename if found else ("PullRequest" if "/pull/" in url else "Issue")
-            previous = ThreadState(
-                kind="PullRequest" if kind == "PullRequest" else "Issue", cursor=new_since, seen_at=now
-            )
+            previous = ThreadState(cursor=new_since, seen_at=now)
         since = previous.cursor - SYNC_OVERLAP
         try:
-            if previous.kind == "PullRequest":
-                thread = fetch_pull(self.github, url, since, viewer.login, asks)
+            if is_pull(url):
+                thread = fetch_pull(self.github, url, since, self.viewer.login, asks)
             else:
                 thread = fetch_issue(self.github, url, since, asks)
         except GitHubUnavailableError:
             raise
         except FETCH_ERRORS as err:
             logger.warning("couldn't sync %s, trying again next time: %s", url, err)
+            return _Fetched(previous, None, failed=True)
+        return _Fetched(previous, thread)
+
+    def _apply(self, url: str, found: Found | None, fetched: _Fetched, now: datetime, *, seen: bool) -> list[Event]:
+        """Work out what's new on a fetched thread and record how it stands."""
+        if fetched.failed:
             return []
-        if thread is None:
+        if fetched.thread is None:
             self.state.threads.pop(url, None)
             return []
-        events, state = updates(thread, previous, viewer, self.rules, now)
+        events, state = updates(fetched.thread, fetched.previous, self.viewer, self.rules, now)
         if seen:
             state.seen_at = now
-        if found is not None:
-            state.signature = found.signature
+        # A thread synced without discovery, as on push, gets the signature discovery will see, so it isn't refetched.
+        state.signature = found.signature if found is not None else fetched.thread.signature(yours=state.mine)
         self.state.threads[url] = state
         return events
 
@@ -298,7 +288,7 @@ class Engine:
         if looking_back:
             before = Watch()
         try:
-            pulls = sorted(self._push_wanted())
+            pulls = sorted(self._watched_pulls())
             current = look(self.github, pulls, self.viewer.login, self.wanted)
             if before is None:
                 self.state.watch = current
@@ -358,7 +348,7 @@ class Engine:
 
     def _post(self, e: Event) -> bool:
         """Post an event, or return False when it has to be tried again."""
-        thread = self.state.threads.get(e.thread) if self.settings.slack.threads and e.thread else None
+        thread = self.state.threads.get(e.subject.url) if self.settings.slack.threads else None
         thread_ts = thread.slack_ts if thread else ""
         try:
             sent = self.slack.post(render(e), thread_ts=thread_ts, broadcast=self.settings.slack.broadcast)
@@ -374,13 +364,13 @@ class Engine:
         logger.info("posted %s: %s %s %s", e.kind, e.repo.text, e.subject.text, e.url)
         if thread is not None and not thread.slack_ts:
             thread.slack_ts = sent.ts
-        if e.kind in WITHDRAWS.values() and (watched := self.state.threads.get(e.thread)):
+        if e.kind in WITHDRAWS.values() and (watched := self.state.threads.get(e.subject.url)):
             watched.posts[_post_key(e.kind, e.detail)] = Posted(channel=sent.channel, ts=sent.ts, event=e)
         return True
 
     def _strike(self, e: Event) -> None:
         """Strike out the post an event takes back, if it went up: nothing else was posted about that reviewer."""
-        watched = self.state.threads.get(e.thread)
+        watched = self.state.threads.get(e.subject.url)
         key = _post_key(WITHDRAWS[e.kind], e.detail)
         if watched is None or (posted := watched.posts.get(key)) is None:
             return
@@ -398,12 +388,13 @@ class Engine:
         if not self.dry_run:
             self.state.save(self.settings.state_file)
 
-    def _push_wanted(self) -> set[str]:
-        return {
-            url
-            for url, t in self.state.threads.items()
-            if t.kind == "PullRequest" and t.open and (t.mine or t.reviewing)
-        }
+    def _watched_pulls(self) -> set[str]:
+        return {url for url, t in self.state.threads.items() if is_pull(url) and t.open and (t.mine or t.reviewing)}
+
+    def _subscriptions_wanted(self) -> dict[str, list[str]]:
+        """Give each pull request worth push the event types its role can use for the kinds wanted."""
+        wanted = {url: event_types(self.wanted, yours=self.state.threads[url].mine) for url in self._watched_pulls()}
+        return {url: types for url, types in wanted.items() if types}
 
     def _review_digest(self, now: datetime) -> None:
         if EventKind.REVIEW_DIGEST not in self.wanted or not due(

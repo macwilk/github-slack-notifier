@@ -1,11 +1,11 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
 from github_slack_notifications.digest import due, review_digest
 from github_slack_notifications.events import EventKind
 from github_slack_notifications.settings import Digest
-from tests.support import actor, fake_github
+from tests.support import NOON, fake_github, page, waiting
 
 NEW_YORK = Digest(time="09:00", timezone="America/New_York")
 MONDAY_9_30_NY = datetime(2026, 6, 1, 13, 30, tzinfo=UTC)
@@ -32,21 +32,8 @@ def test_weekends() -> None:
 
 
 def test_lists_whats_waiting_oldest_first() -> None:
-    def waiting(number: int, created: str) -> dict[str, object]:
-        return {
-            "url": f"https://github.com/acme/app/pull/{number}",
-            "number": number,
-            "title": f"Change {number}",
-            "createdAt": created,
-            "author": actor("kim"),
-            "repository": {"nameWithOwner": "acme/app", "url": "https://github.com/acme/app"},
-        }
-
-    page = {
-        "pageInfo": {"hasNextPage": False, "endCursor": None},
-        "nodes": [waiting(9, "2026-05-31T12:00:00Z"), waiting(4, "2026-05-25T12:00:00Z")],
-    }
-    event = review_digest(fake_github({"graphql:WaitingOnYou": {"data": {"search": page}}}), MONDAY_9_30_NY)
+    found = page([waiting(9, NOON - timedelta(days=1)), waiting(4, NOON - timedelta(days=7))])
+    event = review_digest(fake_github({"graphql:WaitingOnYou": {"data": {"search": found}}}), MONDAY_9_30_NY)
     assert event is not None
     assert (event.kind, event.detail, event.id) == (
         EventKind.REVIEW_DIGEST,
@@ -60,5 +47,5 @@ def test_lists_whats_waiting_oldest_first() -> None:
 
 
 def test_nothing_waiting_means_no_digest() -> None:
-    page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}
-    assert review_digest(fake_github({"graphql:WaitingOnYou": {"data": {"search": page}}}), MONDAY_9_30_NY) is None
+    gh = fake_github({"graphql:WaitingOnYou": {"data": {"search": page([])}}})
+    assert review_digest(gh, MONDAY_9_30_NY) is None

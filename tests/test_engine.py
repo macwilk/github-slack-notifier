@@ -1,4 +1,5 @@
 import json
+import threading
 from typing import Any
 lazy from collections.abc import Callable
 lazy from datetime import datetime
@@ -21,17 +22,21 @@ from tests.support import (
     comment,
     counts,
     fake_slack,
+    found_pull,
     happened,
     minutes,
     my_comment,
     no_sleep,
+    notification,
     operation_of,
+    page,
     pull,
     reaction,
     respond,
     review,
     review_thread,
     settings,
+    waiting,
 )
 
 # Everything but the digest, running CI and description edits, which the tests ask for when they want them.
@@ -102,9 +107,7 @@ class World:
                 "viewer": {"organizations": {"nodes": [{"teams": {"nodes": [{"combinedSlug": "acme/platform"}]}}]}}
             },
             "SyncPullRequest": lambda _: {"resource": self.pull},
-            "WaitingOnYou": lambda _: {
-                "search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.waiting}
-            },
+            "WaitingOnYou": lambda _: {"search": page(self.waiting)},
             "Discover": self._discover,
             "YourReactions": lambda _: {
                 "viewer": {
@@ -135,9 +138,7 @@ class World:
         mine = "author:@me" in str(body["variables"])
         found = {key: self.pull[key] for key in ("url", "updatedAt", "state", "headRefOid", "mergeable")}
         rollup = self.pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"]
-        commits = {"nodes": [{"commit": {"statusCheckRollup": {"state": rollup}}}]}
-        nodes = [{"__typename": "PullRequest", **found, "commits": commits}] if mine and self.discoverable else []
-        return {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}
+        return {"search": page([found_pull(rollup, **found)] if mine and self.discoverable else [])}
 
     def slack(self, request: httpx2.Request) -> httpx2.Response:
         if self.slack_down:
@@ -251,19 +252,33 @@ def test_muted_authors_and_your_own_activity_stay_quiet(world: World, tmp_path: 
     assert world.posts == []
 
 
+FAILING = {
+    "state": "FAILURE",
+    "contexts": {
+        "nodes": [check("build", "SUCCESS"), {"__typename": "StatusContext", "context": "Vercel", "state": "FAILURE"}]
+    },
+}
+
+
+def test_a_new_pull_requests_failed_workflow_is_posted_once(world: World, tmp_path: Path) -> None:
+    world.discoverable = False
+    e = engine(world, tmp_path)
+    e.cycle()
+    world.advance(1)
+    world.discoverable = True
+    world.pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = FAILING
+    world.inbox = [notification("n1", "CheckSuite", "CI workflow run failed for add-widget branch")]
+    e.cycle()
+    e.deliver()
+    failures = [text for text in texts(world) if "CI failed" in text]
+    assert failures == [":red_circle: CI failed · #7 Add the widget"], "the card covers it, not the inbox too"
+
+
 def test_ci_results_including_commit_statuses(world: World, tmp_path: Path) -> None:
     e = engine(world, tmp_path)
     e.cycle()
     world.advance(1)
-    world.pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = {
-        "state": "FAILURE",
-        "contexts": {
-            "nodes": [
-                check("build", "SUCCESS"),
-                {"__typename": "StatusContext", "context": "Vercel", "state": "FAILURE"},
-            ]
-        },
-    }
+    world.pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = FAILING
     e.cycle()
     e.deliver()
     assert texts(world) == [":red_circle: CI failed · #7 Add the widget"]
@@ -379,6 +394,12 @@ def syncs(world: World) -> list[dict[str, Any]]:
     return [variables for operation, variables in world.asked if operation == "SyncPullRequest"]
 
 
+def test_the_first_run_leaves_closed_threads_unfetched(world: World, tmp_path: Path) -> None:
+    world.pull["state"] = "MERGED"
+    engine(world, tmp_path).cycle()
+    assert syncs(world) == []
+
+
 def test_the_refresh_leaves_what_discovery_found_unchanged_alone(world: World, tmp_path: Path) -> None:
     e = engine(world, tmp_path)
     e.cycle()
@@ -401,11 +422,34 @@ def test_ci_is_asked_for_only_on_your_own_pull_requests(world: World, tmp_path: 
     assert [v["ci"] for v in syncs(world)] == [True, False], "a thread seen first could be yours, then only yours are"
 
 
+def test_a_pull_request_synced_by_push_isnt_fetched_again_by_the_next_cycle(world: World, tmp_path: Path) -> None:
+    e = engine(world, tmp_path)
+    e.cycle()
+    world.advance(0.2)
+    world.add_comment("c1", "kim", "Pushed")
+    e.sync_pushed({PULL})
+    fetched = len(syncs(world))
+    e.cycle()
+    assert len(syncs(world)) == fetched
+
+
+def test_due_threads_are_fetched_side_by_side(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    e = engine(world, tmp_path)
+    together = threading.Barrier(2, timeout=5)
+
+    def fetch(url: str, *_: object) -> str:
+        together.wait()
+        return url
+
+    monkeypatch.setattr(e, "_fetch", fetch)
+    assert e._fetch_all({"b", "a"}, NOON, NOON) == [("a", "a"), ("b", "b")], "one at a time would time out"
+
+
 def test_push_stays_off_without_a_kind_it_speeds_up(world: World, tmp_path: Path) -> None:
     e = engine(world, tmp_path, notify=[EventKind.COMMENT], push=True)
     e.cycle()
     e.cycle()
-    assert e._push_wanted() == {PULL}
+    assert e._watched_pulls() == {PULL}
     assert "/event-subscriptions" not in world.paths
 
 
@@ -521,33 +565,16 @@ class TestSlackOutages:
 
 def test_inbox_notifications_are_marked_read_once_synced(world: World, tmp_path: Path) -> None:
     world.inbox = [
-        {
-            "id": "n1",
-            "reason": "author",
-            "updated_at": NOON.isoformat(),
-            "subject": {
-                "title": "Add the widget",
-                "type": "PullRequest",
-                "url": "https://api.github.com/repos/acme/app/pulls/7",
-            },
-            "repository": {"full_name": "acme/app", "html_url": "https://github.com/acme/app"},
-        }
+        notification(
+            "n1", "PullRequest", "Add the widget", "https://api.github.com/repos/acme/app/pulls/7", reason="author"
+        )
     ]
     engine(world, tmp_path).cycle()
     assert world.marked_read == ["n1"]
 
 
 def test_the_review_digest_goes_out_once_a_day(world: World, tmp_path: Path) -> None:
-    world.waiting = [
-        {
-            "url": "https://github.com/acme/app/pull/9",
-            "number": 9,
-            "title": "Change",
-            "createdAt": NOON.isoformat(),
-            "author": actor("kim"),
-            "repository": {"nameWithOwner": "acme/app", "url": "https://github.com/acme/app"},
-        }
-    ]
+    world.waiting = [waiting(9)]
     digest = Digest(time="09:00", timezone="UTC", weekdays_only=False)
     e = engine(world, tmp_path, notify=[*POSTED, EventKind.REVIEW_DIGEST], digest=digest)
     e.cycle()

@@ -252,11 +252,13 @@ class TestRender:
             ":ballot_box_with_check: *greptile-apps* resolved "
             "<https://github.com/acme/app/pull/7#issuecomment-5|their comment> `a.py:2`"
         )
-        unresolved = event(kind=EventKind.UNRESOLVED, actor="", target="Your comment", location="a.py:2")
-        assert render(unresolved).sections[1] == (
-            ":arrows_counterclockwise: <https://github.com/acme/app/pull/7#issuecomment-5|Your comment> `a.py:2` "
-            "was unresolved"
+        unresolved = event(
+            kind=EventKind.UNRESOLVED, actor="", target="a comment from greptile-apps[bot]", location="a.py:2"
         )
+        assert render(unresolved).sections[1] == (
+            ":arrows_counterclockwise: <https://github.com/acme/app/pull/7#issuecomment-5|A comment from greptile-apps>"
+            " `a.py:2` was unresolved"
+        ), "capitalized where it opens the line, and an app under its plain name"
 
     def test_a_withdrawn_request_is_struck_out_in_grey(self) -> None:
         requested = event(kind=EventKind.REVIEW_REQUESTED, actor="kim", target="your review")

@@ -1,4 +1,5 @@
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -47,7 +48,7 @@ def test_the_environment_wins_over_the_file(tmp_path: Path, monkeypatch: pytest.
     assert settings.is_muted_author("Dependabot[bot]")
     assert not settings.is_muted_repo("acme/app")
     assert settings.ignored_checks("acme/app") == {"lint"}
-    assert settings.digest.timezone == "America/New_York"
+    assert settings.digest.timezone == ZoneInfo("America/New_York")
 
 
 def test_keeps_state_next_to_the_config_file(tmp_path: Path) -> None:
@@ -61,6 +62,7 @@ def test_keeps_state_next_to_the_config_file(tmp_path: Path) -> None:
         ("notify: [merge]\n", "input_value='merge'"),
         ("github_token: gho_x\n", "github_token only come from the environment"),
         ("digest:\n  time: '9am'\n", "isn't a time like 09:00"),
+        ("digest:\n  time: 9:30\n", "570 isn't a time like 09:00"),
         ("digest:\n  timezone: Mars/Olympus\n", "isn't a timezone"),
         ("sync_interval: 5\n", "greater than or equal to 15"),
         ("- a list\n", "expected a mapping"),

@@ -1,10 +1,16 @@
+import logging
 import re
 from dataclasses import dataclass
+from functools import cached_property
+from typing import Any
 lazy from collections.abc import Callable, Iterable
 lazy from datetime import datetime
 
+from pydantic import TypeAdapter
+
 from github_slack_notifications.ci import summarize
 from github_slack_notifications.events import Event, EventKind, Link
+from github_slack_notifications.github import FETCH_ERRORS, GitHubUnavailableError
 from github_slack_notifications.threads import (
     Asks,
     Assigned,
@@ -12,6 +18,7 @@ from github_slack_notifications.threads import (
     Happened,
     Item,
     Merging,
+    Node,
     PullRequest,
     PushedCommit,
     Renamed,
@@ -22,7 +29,10 @@ from github_slack_notifications.threads import (
     Thread,
     name_of,
 )
+lazy from github_slack_notifications.github import GitHub
 lazy from github_slack_notifications.state import ThreadState
+
+logger = logging.getLogger(__name__)
 
 EXCERPT_LENGTH = 1500
 # For a reminder of what was reacted to or resolved, rather than the thing itself.
@@ -93,8 +103,11 @@ class Viewer:
         return self.is_me(reviewer.login) or reviewer.combined_slug.lower() in self.teams
 
     def mentioned_in(self, text: str) -> bool:
-        handles = {self.login.lower(), *self.teams}
-        return any(handle.lower() in handles for handle in _MENTION.findall(text))
+        return any(handle.lower() in self._handles for handle in _MENTION.findall(text))
+
+    @cached_property
+    def _handles(self) -> frozenset[str]:
+        return frozenset({self.login.lower(), *self.teams})
 
 
 def asks_for(wanted: Iterable[EventKind]) -> Asks:
@@ -107,6 +120,54 @@ def asks_for(wanted: Iterable[EventKind]) -> Asks:
         ci=bool(wanted & CI_KINDS),
         commits=EventKind.COMMITTED in wanted,
     )
+
+
+TEAMS_QUERY = """
+query Teams($login: String!) {
+  viewer { organizations(first: 100) { nodes { teams(first: 100, userLogins: [$login]) { nodes { combinedSlug } } } } }
+}
+"""
+
+
+class _Team(Node):
+    combined_slug: str
+
+
+class _Teams(Node):
+    nodes: list[_Team]
+
+
+class _Organization(Node):
+    teams: _Teams
+
+
+class _Organizations(Node):
+    nodes: list[_Organization]
+
+
+class _ViewerNode(Node):
+    organizations: _Organizations
+
+
+class _TeamsData(Node):
+    viewer: _ViewerNode
+
+
+_TEAMS = TypeAdapter(_TeamsData)
+
+
+def fetch_viewer(gh: GitHub) -> Viewer:
+    """Find out who you are, and the teams you're on, for review requests and mentions aimed at a team."""
+    login = gh.login
+    try:
+        orgs = gh.graphql(TEAMS_QUERY, {"login": login}, _TEAMS).viewer.organizations.nodes
+        teams = frozenset(team.combined_slug.lower() for org in orgs for team in org.teams.nodes)
+    except GitHubUnavailableError:
+        raise
+    except FETCH_ERRORS as err:
+        logger.warning("couldn't read your teams, so team mentions and requests won't count: %s", err)
+        teams = frozenset()
+    return Viewer(login=login, teams=teams)
 
 
 @dataclass(frozen=True)
@@ -136,8 +197,8 @@ def excerpt(text: str, limit: int = EXCERPT_LENGTH) -> str:
 
 
 def people(names: list[str]) -> str:
-    """Name everyone once, in order, as "kim, lee and sam", with apps under their plain names."""
-    unique = list(dict.fromkeys(name.removesuffix("[bot]") for name in names))
+    """Name everyone once, in order, as "kim, lee and sam"."""
+    unique = list(dict.fromkeys(names))
     return " and ".join([", ".join(unique[:-1]), unique[-1]]) if len(unique) > 1 else "".join(unique)
 
 
@@ -283,25 +344,21 @@ def _merging(c: _Context, item: Merging) -> Event | None:
     )
 
 
+# The handler that works out each kind of timeline item's event.
+_HANDLERS: dict[type, Callable[[_Context, Any], Event | None]] = {
+    Comment: _comment,
+    Review: _review,
+    ReviewRequested: _review_requested,
+    Assigned: _assigned,
+    Renamed: _renamed,
+    ReviewDismissed: _dismissed,
+    Happened: _happened,
+    Merging: _merging,
+}
+
+
 def _item(c: _Context, item: Item) -> Event | None:
-    match item:
-        case Comment():
-            event = _comment(c, item)
-        case Review():
-            event = _review(c, item)
-        case ReviewRequested():
-            event = _review_requested(c, item)
-        case Assigned():
-            event = _assigned(c, item)
-        case Renamed():
-            event = _renamed(c, item)
-        case ReviewDismissed():
-            event = _dismissed(c, item)
-        case Happened():
-            event = _happened(c, item)
-        case Merging():
-            event = _merging(c, item)
-    return event
+    return _HANDLERS[type(item)](c, item)
 
 
 def _approved(pr: PullRequest) -> bool:
@@ -405,7 +462,6 @@ def updates(
 
     state = previous.model_copy(
         update={
-            "kind": "PullRequest" if pr else "Issue",
             # A timeline not asked for counts as read up to now, so wanting more later doesn't dig up the past.
             "cursor": max([previous.cursor, *(item.created_at for item in items)])
             if thread.timeline_items is not None

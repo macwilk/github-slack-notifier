@@ -3,6 +3,7 @@ import time
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from functools import cached_property
+from typing import Any
 from urllib.parse import urlencode
 lazy from collections.abc import Callable, Iterator, Mapping
 
@@ -66,7 +67,8 @@ class _GraphQLError(BaseModel):
 
 
 class _GraphQLReply(BaseModel):
-    data: JsonValue = None
+    # Left as parsed, to be checked once against the shape the caller expects.
+    data: Any = None
     errors: list[_GraphQLError] = Field(default_factory=list)
 
 

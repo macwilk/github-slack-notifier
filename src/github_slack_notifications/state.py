@@ -1,6 +1,6 @@
 import os
 from datetime import date, datetime, timedelta
-from typing import Literal, Self
+from typing import Self
 lazy from pathlib import Path
 
 from pydantic import BaseModel, Field, ValidationError
@@ -22,7 +22,6 @@ class Posted(BaseModel):
 
 
 class ThreadState(BaseModel):
-    kind: Literal["PullRequest", "Issue"]
     # Timeline items from here on haven't been looked at yet.
     cursor: datetime
     # What discovery last saw of the thread, so an unchanged one isn't fetched again.
@@ -40,6 +39,12 @@ class ThreadState(BaseModel):
     ready_at_head: str = ""
     conflict_at_head: str = ""
     slack_ts: str = ""
+
+    @property
+    def tells_ci(self) -> bool:
+        """Whether its CI is told on its own card: it's your pull request, which alone has a head, and still open."""
+        return bool(self.head) and self.mine and self.open
+
     # Where review requests and the assignment went in Slack, by kind and reviewer, to strike them out if they're
     # taken back.
     posts: dict[str, Posted] = Field(default_factory=dict)
@@ -58,6 +63,7 @@ class Subscription(BaseModel):
     id: str
     events_url: str
     expires_at: datetime
+    event_types: list[str] = Field(default_factory=list)
 
 
 class State(BaseModel):

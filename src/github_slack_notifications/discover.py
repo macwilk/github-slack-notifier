@@ -3,7 +3,7 @@ lazy from datetime import datetime
 from pydantic import Field, TypeAdapter
 
 from github_slack_notifications.github import GitHub, rfc3339
-from github_slack_notifications.threads import Node, Searched, search_all
+from github_slack_notifications.threads import Marks, Node, Searched, search_all
 
 QUERY = """
 query Discover($query: String!, $after: String) {
@@ -54,13 +54,10 @@ class Found(Node):
 
     @property
     def signature(self) -> str:
-        """What changes whenever the thread has news, including CI that doesn't touch the thread's own updated_at."""
-        updated = self.updated_at.isoformat() if self.updated_at else ""
-        if not self.mine:
-            return f"{updated}|{self.state}|{self.head_ref_oid}"
         commit = self.commits.nodes[-1].commit if self.commits and self.commits.nodes else None
         rollup = commit.status_check_rollup.state if commit and commit.status_check_rollup else ""
-        return f"{updated}|{self.state}|{self.head_ref_oid}|{rollup}|{self.mergeable}"
+        marks = Marks(self.updated_at, self.state, self.head_ref_oid, rollup, self.mergeable)
+        return marks.signature(yours=self.mine)
 
 
 _SEARCH = TypeAdapter(Searched[Found])

@@ -110,7 +110,7 @@ class TestResolves:
         )
         assert [(e.kind, e.actor, e.target, e.location) for e in events] == [
             (K.RESOLVED, "greptile-apps[bot]", "their comment", "widget.py:3"),
-            (K.RESOLVED, "kim", "a comment from greptile-apps", "widget.py:3"),
+            (K.RESOLVED, "kim", "a comment from greptile-apps[bot]", "widget.py:3"),
         ]
         assert (events[0].url, events[0].excerpt, events[0].subject.text) == (
             f"{PULL}#discussion_t1",
@@ -130,8 +130,8 @@ class TestResolves:
     def test_unresolved_on_your_pull_request_without_saying_who(self) -> None:
         events = news(review_thread("t1", "greptile-apps[bot]"), review_thread("t2", "me"))
         assert [(e.kind, e.actor, e.target) for e in events] == [
-            (K.UNRESOLVED, "", "A comment from greptile-apps"),
-            (K.UNRESOLVED, "", "Your comment"),
+            (K.UNRESOLVED, "", "a comment from greptile-apps[bot]"),
+            (K.UNRESOLVED, "", "your comment"),
         ]
 
 
@@ -162,7 +162,7 @@ class TestReactions:
     def test_app_reactions_when_unmuted(self) -> None:
         unmuted = Rules(RULES.is_muted_author, RULES.ignored_checks, app_reactions_muted=False)
         events = news(my_comment("c1", [reaction("app", "greptile-apps[bot]")]), rules=unmuted)
-        assert [e.actor for e in events] == ["greptile-apps"]
+        assert [e.actor for e in events] == ["greptile-apps[bot]"]
 
     def test_nothing_new_says_nothing(self) -> None:
         assert news(my_comment("c1", [reaction("app", "greptile-apps[bot]"), reaction("mine", "me")])) == []

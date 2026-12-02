@@ -30,9 +30,7 @@ RULES = Rules(
 
 
 def previous(**fields: object) -> ThreadState:
-    return ThreadState.model_validate(
-        {"kind": "PullRequest", "cursor": EARLIER, "seen_at": EARLIER, "head": "abc", **fields}
-    )
+    return ThreadState.model_validate({"cursor": EARLIER, "seen_at": EARLIER, "head": "abc", **fields})
 
 
 def kinds(thread: dict[str, object], before: ThreadState | None = None, viewer: Viewer = ME) -> list[EventKind]:
@@ -118,7 +116,7 @@ class TestCommitsOnYourPull:
         commits = [pushed("abc", "me"), pushed("k1", "kim"), pushed("m1", "me"), pushed("g1", "greptile-apps[bot]")]
         events, _ = run(pull(recentCommits={"nodes": commits}, headRefOid="g1"))
         assert [(e.kind, e.actor, e.detail, [(d.text, d.note) for d in e.details]) for e in events] == [
-            (K.COMMITTED, "kim and greptile-apps", "2 commits", [("Commit k1", "k1"), ("Commit g1", "g1")])
+            (K.COMMITTED, "kim and greptile-apps[bot]", "2 commits", [("Commit k1", "k1"), ("Commit g1", "g1")])
         ]
 
     def test_your_own_pushes_and_muted_authors_say_nothing(self) -> None:
@@ -316,9 +314,9 @@ class TestOnOthersThreads:
             comment("c1", "lee", "ping @me"),
             happened("AssignedEvent", "e1", "kim", assignee=actor("me")),
         ]
-        events, state = updates(Thread.model_validate(issue(items=items)), previous(kind="Issue"), ME, RULES, NOON)
+        events, state = updates(Thread.model_validate(issue(items=items)), previous(head=""), ME, RULES, NOON)
         assert [e.kind for e in events] == [K.MENTIONED, K.ASSIGNED]
-        assert state.kind == "Issue"
+        assert not state.tells_ci, "an issue has no CI of its own"
 
 
 def test_asks_only_for_what_the_kinds_wanted_need() -> None:
@@ -367,7 +365,7 @@ def test_excerpt(text: str, want: str) -> None:
     ("names", "want"),
     [
         (["kim"], "kim"),
-        (["kim", "greptile-apps[bot]", "kim"], "kim and greptile-apps"),
+        (["kim", "greptile-apps[bot]", "kim"], "kim and greptile-apps[bot]"),
         (["kim", "lee", "sam"], "kim, lee and sam"),
     ],
 )

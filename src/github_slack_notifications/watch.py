@@ -311,6 +311,7 @@ class Lens:
         starter = name_of(first.author if first else None)
         yours = self.viewer.is_me(name_of(thread.pull_request.author))
         started_it = self.viewer.is_me(starter)
+        target = "your comment" if started_it else f"a comment from {starter}"
         common: dict[str, object] = {
             "id": f"{'resolved' if thread.is_resolved else 'unresolved'}:{thread.id}:{self.now.isoformat()}",
             "at": self.now,
@@ -325,16 +326,10 @@ class Lens:
                 return None
             if not (yours or started_it):
                 return None
-            if started_it:
-                target = "your comment"
-            elif starter == resolver:
-                target = "their comment"
-            else:
-                target = f"a comment from {people([starter])}"
+            target = "their comment" if starter == resolver and not started_it else target
             return Event.model_validate(common | {"kind": EventKind.RESOLVED, "actor": resolver, "target": target})
         if not yours:
             return None
-        target = "Your comment" if started_it else f"A comment from {people([starter])}"
         return Event.model_validate(common | {"kind": EventKind.UNRESOLVED, "target": target})
 
     def _counts(self, reaction: Reaction) -> bool:
